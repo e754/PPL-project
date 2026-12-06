@@ -25,15 +25,17 @@
 ;; other words are ignored. Only training essays pick the list, so held-out
 ;; and AI essays don't influence which words are used.
 ;;
-;; Likelihoods are computed as exact fractions, so multiplying thousands of
-;; word probabilities never underflows; every occurrence of a top-100 word in
-;; every essay is used.
+;; Every occurrence of a top-100 word is observed with
+;;   (observe! (equal? (make-categorical ...) w))
+;; and Roulette does all of the inference. Probabilities are exact fractions,
+;; so multiplying thousands of them never underflows.
 
 (require racket/string
          racket/list
          racket/file
          racket/format
-         racket/match)
+         racket/match
+         racket/sequence)
 
 (provide students-with-essays
          top-words
@@ -181,10 +183,6 @@
 ;; the probabilistic model
 ;; ---------------------------------------------------------------------------
 
-;; (uniform-choice '(x y z)) is x, y, or z, each with probability 1/3.
-(define (uniform-choice xs)
-  (make-categorical (for/list ([x (in-list xs)]) (cons x (/ 1 (length xs))))))
-
 ;; Given a (symbolic) author and a table author -> value, return that author's
 ;; value. This is the "look up the key" step; Roulette tracks every branch.
 (define (lookup author table)
@@ -214,26 +212,66 @@
   (observe! (flip (lookup author (for/list ([l (in-list log-liks)])
                                    (cons (car l) (exp (- (cdr l) best-log))))))))
 
-;; `essay` is a count table: word -> number of occurrences.
+;; How many words to observe per query (see `infer-author`).
+(define chunk-size (make-parameter 200))
+
+;; Every word occurrence in a count table (word -> count), as a list.
+(define (essay-words essay)
+  (for*/list ([(w n) (in-hash essay)] [_ (in-range n)]) w))
+
+;; Posterior over authors after reading `essay`, starting from `prior`
+;; (a list of (author . probability)). `models` maps each author to a model.
+;;
+;; Each word is observed exactly like a ciphertext letter:
+;;   (observe! (equal? (enc (letter-dist) key) 20))     ; Caesar
+;;   (observe! (equal? (word-dist author models w) w))  ; here
+;; and Roulette does the inference.
+;;
+;; Essays are read in chunks of `chunk-size` words: observe a chunk, take the
+;; posterior, and use it as the prior for the next chunk (sequential Bayesian
+;; updating, the same "learning from data" as the coin example). Observing
+;; a whole long essay in one query makes Roulette's exact fractions grow
+;; without bound; a 12,000-word essay ran the engine out of memory. Between
+;; chunks the posterior is rounded to double precision (~16 digits) and
+;; turned back into an exact fraction, so each chunk starts small.
+;;
+;; With very large fractions the engine's results carry rounding error: on
+;; long essays some authors came back with posteriors like -1e-53. Anything
+;; that small is noise (at least 1e16 times below the leading author), so
+;; authors whose posterior is not positive are dropped and the rest are
+;; renormalized to sum to 1.
+(define (infer-author prior models essay)
+  (define final
+    (for/fold ([prior prior]) ([chunk (in-slice (chunk-size) (essay-words essay))])
+      (clear-cache!)
+      (define d
+        (query
+         (define author (make-categorical prior))
+         (for ([w (in-list chunk)])
+           (observe! (equal? (word-dist author models w) w)))
+         author))
+      (define kept
+        (for/list ([(a p) (in-pmf d)] #:when (positive? p))
+          (cons a (inexact->exact (exact->inexact p)))))
+      (define total (apply + (map cdr kept)))
+      (for/list ([a+p (in-list kept)]) (cons (car a+p) (/ (cdr a+p) total)))))
+  (pmf (for/hash ([a+p (in-list final)]) (values (car a+p) (cdr a+p)))))
 
 ;; ATTRIBUTION: who, among these students, wrote `essay`?
-;; `models` is a list of (student-id . model). Returns a pmf over student ids.
+;; `models` is a list of (student-id . model). Starts from a uniform prior,
+;; like the uniform prior on Caesar keys. Returns a pmf over student ids.
 (define (attribute essay models)
-  (query
-   (define author (uniform-choice (map car models)))
-   (observe-essay! author models essay)
-   author))
+  (infer-author (for/list ([m (in-list models)]) (cons (car m) (/ 1 (length models))))
+                models essay))
 
 ;; VERIFICATION: did `student` write `essay`, or did someone else?
 ;; "Someone else" is modeled by `background`, a model built from many other
 ;; students. `prior` is how likely we think it is, before reading, that the
 ;; student wrote it. Returns a pmf over #t / #f.
 (define (verify essay student-model background #:prior [prior 1/2])
-  (query
-   (define wrote-it (flip prior))
-   (define models (list (cons #t student-model) (cons #f background)))
-   (observe-essay! wrote-it models essay)
-   wrote-it))
+  (infer-author (list (cons #t prior) (cons #f (- 1 prior)))
+                (list (cons #t student-model) (cons #f background))
+                essay))
 
 ;; ---------------------------------------------------------------------------
 ;; experiment (milestone 1 plan)
@@ -300,18 +338,13 @@
               (fmt own) (fmt (verify-confidence own))
               (fmt fake) (fmt (verify-confidence fake))
               (~a ai-name #:min-width 11) (fmt ai-p) (fmt (verify-confidence ai-p)))
+      (flush-output)
       (list (equal? guess id) (> own 1/2) (<= fake 1/2) (<= ai-p 1/2)
             (verify-confidence own) (> own 1/2)
             (verify-confidence fake) (<= fake 1/2)
             (verify-confidence ai-p) (<= ai-p 1/2))))
 
-  ;; --- confusion matrices ---
-  ;; Each row stores: (attr-correct own-accepted imp-rejected ai-rejected
-  ;;                   conf-own own-accepted conf-imp imp-rejected conf-ai ai-rejected)
-  ;; For each category we need counts and mean confidence split by predicted outcome.
-
   (define (cell-stats conf-k accepted-k)
-    ;; returns (count-accepted mean-conf-accepted count-rejected mean-conf-rejected)
     (define accepted (filter (lambda (r) (list-ref r accepted-k)) rows))
     (define rejected (filter (lambda (r) (not (list-ref r accepted-k))) rows))
     (define (avg-conf rs)
