@@ -47,6 +47,7 @@
          synthetic-essays
          build-model
          attribute
+         pmf-argmax
          verify
          run-experiment)
 
