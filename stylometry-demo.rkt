@@ -6,6 +6,7 @@
 ;; 1. Students from raw text
 ;; ---------------------------------------------------------------------------
 
+#|
 (define alice
   (make-student "alice"
                 (text->frequency
@@ -57,3 +58,4 @@
 ;; An AI-written essay: is it attributed to student 0009?
 (compare-essay (read-frequency "synthetic_data_frequency/claude_01.csv")
                (first students))
+|#
